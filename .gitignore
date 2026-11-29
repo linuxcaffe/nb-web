@@ -14,3 +14,7 @@ graphify-out/
 .api_token
 fly.toml
 .fly-*
+
+# Claude Code orientation and skills: local only, not published
+CLAUDE.md
+.claude/
