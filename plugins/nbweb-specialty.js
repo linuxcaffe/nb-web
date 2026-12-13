@@ -313,15 +313,37 @@
     // invariant 14). Every other /api/template caller in this codebase
     // (cine, hledger, templates.js) already gets its path this way; this one
     // used to hardcode it instead.
-    async function _fetchTemplateContent(name) {
+    // The notebook's own .templates/<name>.md wins over the global one (djp:.templates/project.md
+    // over ~/.nb/.templates/project.md), the same order the add:org wizard uses.
+    async function _fetchTemplateContent(name, notebook) {
         const listR = await fetch('/api/templates');
         if (!listR.ok) return null;
         const { templates } = await listR.json();
-        const entry = (templates || []).find(t => t.scope === 'global' && t.name === name);
+        const list = templates || [];
+        const entry = list.find(t => t.scope === 'local' && t.notebook === notebook && !t.subfolder && t.name === name)
+                   || list.find(t => t.scope === 'global' && t.name === name);
         if (!entry) return null;
         const r = await fetch(`/api/template?path=${encodeURIComponent(entry.path)}`);
         if (!r.ok) return null;
         return (await r.json()).content || null;
+    }
+
+    // Values for a template's {{placeholders}}, taken from the open note (the other half of the
+    // pair): project_slug is the project note's stem, client_slug the part of `project:` before
+    // the colon, and any other field of the same name in its frontmatter. A field with no value
+    // gets '' (its {{field|default}} then applies), never left as literal {{field}} text.
+    const _PAIR_BUILTINS = new Set(['title', 'name', 'input', 'tags', 'content', 'date', 'day', 'time', 'weather']);
+    function _pairVars(tpl, projectStem) {
+        const meta = NbMain.activeNote?.()?.meta || {};
+        const proj = String(meta.project || '');
+        const known = { ...meta, project_slug: projectStem, client_slug: proj.includes(':') ? proj.split(':')[0] : '' };
+        const vars = {};
+        for (const m of (tpl || '').matchAll(/\{\{(\w+)(?::[^{}]*|\|[^{}]*)?\}\}/g)) {
+            if (_PAIR_BUILTINS.has(m[1])) continue;
+            const v = known[m[1]];
+            vars[m[1]] = (v == null || typeof v === 'object') ? '' : String(v);
+        }
+        return vars;
     }
 
     let _pairPopup = null;
@@ -356,14 +378,16 @@
         pop.querySelector('.nb-pair-cancel').onclick  = () => _closePairPopup();
         pop.querySelector('.nb-pair-confirm').onclick = async () => {
             _closePairPopup();
-            let tplContent = await _fetchTemplateContent('project-reports');
+            let tplContent = await _fetchTemplateContent('project-reports', notebook);
             if (tplContent && sourceFile)
                 tplContent = tplContent.replace(/^source:\s*$/m, `source: ${sourceFile}`);
+            const projectStem = sourceFile.split('/').pop().replace(/\.md$/i, '');
             const r = await fetch('/api/notes', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ notebook, title: reportsTitle,
-                    filename: reportsFilename, template_content: tplContent || '' }),
+                    filename: reportsFilename, template_content: tplContent || '',
+                    vars: _pairVars(tplContent, projectStem) }),
             });
             const d = await r.json();
             if (d?.selector) NbMain.openNote(d.selector);
@@ -381,18 +405,21 @@
         pop.querySelector('.nb-pair-cancel').onclick = () => _closePairPopup();
         pop.querySelector('.nb-pair-create').onclick = async () => {
             _closePairPopup();
-            const tplContent     = await _fetchTemplateContent('project');
-            const projectFilename = targetSel.replace(/^.*:/, '');
-            const stem           = projectFilename.replace(/\.md$/i, '');
+            const tplContent     = await _fetchTemplateContent('project', notebook);
+            const projectFilename = targetSel.replace(/^.*:/, '');   // folder path included
+            const stem           = projectFilename.split('/').pop().replace(/\.md$/i, '');
             const r = await fetch('/api/notes', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ notebook, title: stem,
-                    filename: projectFilename, template_content: tplContent || '' }),
+                    filename: projectFilename, template_content: tplContent || '',
+                    vars: _pairVars(tplContent, stem) }),
             });
             const d = await r.json();
+            // source: is relative to the reports note's folder (_pairedSel prefixes it), so a bare
+            // filename: the full path pointed the chip at <folder>/<folder>/x.md (Herb_Lab, 2026-12-13).
             if (d?.selector && reportsNoteSel)
-                await _patchFMSource(reportsNoteSel, d.selector.replace(/^.*:/, ''));
+                await _patchFMSource(reportsNoteSel, d.selector.split(/[:/]/).pop());
             if (d?.selector) NbMain.openNote(d.selector);
         };
         pop.querySelector('.nb-pair-link').onclick = () => {

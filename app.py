@@ -6218,7 +6218,12 @@ def _ensure_journal_stubs(journal_path: Path):
         return
     import re as _re
     text = journal_path.read_text(errors='replace')
-    for m in _re.finditer(r'^include\s+(\S+)', text, _re.MULTILINE):
+    # hledger reads the path to the end of the line, spaces included ((\S+) made a stray
+    # `journals/Quanset` from "Quanset hut assembley-gen...", 2026-12-13); a glob is a pattern,
+    # not a file to stub.
+    for m in _re.finditer(r'^include[ \t]+(.+?)[ \t]*$', text, _re.MULTILINE):
+        if any(c in m.group(1) for c in '*?['):
+            continue
         inc = (journal_path.parent / m.group(1)).resolve()
         if not inc.exists():
             inc.parent.mkdir(parents=True, exist_ok=True)
