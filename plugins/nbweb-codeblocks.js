@@ -3169,7 +3169,7 @@
     // substitution needed beyond the AT: path itself). Always live against
     // real disk state, never a cache (Q6 -- an action about to write files
     // can't trust a possibly-stale exists-check).
-    async function _addOrgExecuteLeaf(leaf, notebook, values, templates) {
+    async function _addOrgExecuteLeaf(leaf, notebook, values, templates, tplVars = values) {
         if (!_addOrgConditionMet(leaf, values)) return { status: 'skipped' };
 
         // today: no TEMPLATE/AT at all -- a hardcoded quick-action, not file
@@ -3274,7 +3274,7 @@
                     // landed as something else entirely.
                     filename: title + '.md',
                     type: 'note',
-                    template_content: templateContent, vars: values,
+                    template_content: templateContent, vars: tplVars,
                 }),
             });
             const d = await r.json();
@@ -3297,8 +3297,22 @@
     // dotfile leaf appearing before the real content note in document order
     // won navigation, landing the user on a bare journal-path config file
     // instead of the note they actually just asked to create.
+    // A field that appears in any leaf's AT: path names a file or folder: it's a slug. Template
+    // bodies get it sanitized too, the same value the path got, or a dotfile's `journal:` and a
+    // reports note's `source:` point at a spaced name that doesn't exist (djp:projects/Herb_Lab,
+    // 2026-12-13: the journal landed in a second "Herb Lab/" folder and the reports chip made a
+    // stray "Herb Lab.md"). Other fields (rate, billing_type, ...) stay as typed.
+    function _addOrgTemplateVars(leaves, values) {
+        const pathFields = new Set();
+        for (const leaf of leaves) for (const f of _addOrgPlaceholderFields(leaf.at || '')) pathFields.add(f.name);
+        const out = {};
+        for (const [k, v] of Object.entries(values)) out[k] = pathFields.has(k) ? _addOrgSanitizeSlug(v) : v;
+        return out;
+    }
+
     async function _addOrgExecuteBranch(node, notebook, values) {
         const leaves = _addOrgActionLeaves(node);
+        const tplVars = _addOrgTemplateVars(leaves, values);
         const templates = new Map();
         for (const leaf of leaves) {
             if (leaf.template && !templates.has(leaf.template)) {
@@ -3308,7 +3322,7 @@
         const results = [];
         let primarySelector = null;
         for (const leaf of leaves) {
-            const r = await _addOrgExecuteLeaf(leaf, notebook, values, templates);
+            const r = await _addOrgExecuteLeaf(leaf, notebook, values, templates, tplVars);
             results.push({ leaf, ...r });
             const isDotfile = r.selector && (r.selector.split('/').pop() || '').startsWith('.');
             const isPrimaryKind = leaf.kind === 'note' || leaf.kind === 'today';
