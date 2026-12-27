@@ -1047,6 +1047,10 @@ body {
 .nb-invoice-tbl td { padding: 4px 6px; text-align: left; border-bottom: 1px solid var(--border); }
 .nb-invoice-tbl tfoot td { border-top: 2px solid var(--border); border-bottom: none; padding-top: 6px; }
 .nb-inv-tax      { font-size: 0.82em; color: var(--text-muted); }
+.nb-inv-problem,
+.nb-inv-warning  { font-size: 0.85em; line-height: 1.4; margin-bottom: 10px; }
+.nb-inv-problem  { color: var(--red); }
+.nb-inv-warning  { color: var(--alert); }
 .nb-invoice-fields {
     display: flex; flex-direction: column; gap: 7px; margin-bottom: 16px;
 }

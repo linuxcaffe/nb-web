@@ -6180,7 +6180,7 @@ def _nb_index_add(file_path: Path):
         candidate = candidate.parent
 
 
-def _ensure_journal_stubs(journal_path: Path):
+def _ensure_journal_stubs(journal_path: Path, project: bool = True):
     """Ensure a project's master journal exists, creating it (with
     `include` lines for every real {stem}-gen.*.journal sibling already on
     disk) if it's missing entirely — then, as before, touch any file named
@@ -6205,17 +6205,25 @@ def _ensure_journal_stubs(journal_path: Path):
     rule: generated, never hand-edited), the master journal is the one
     hledger artifact in this system a person might reasonably
     hand-maintain (account declarations, extra includes, opening
-    balances)."""
+    balances).
+
+    A new project master always includes the labour and materials journals, written
+    yet or not: it is created by the .timedot save, which comes just before the first
+    labour journal, so listing only what existed left labour out for good
+    (project-journal-includes finds the ones made before 2026-12-27)."""
     if not journal_path:
         return
     if not journal_path.exists():
-        siblings = sorted(p.name for p in journal_path.parent.glob(f'{journal_path.stem}-gen.*.journal')) \
-            if journal_path.parent.is_dir() else []
+        stem = journal_path.stem
+        siblings = {p.name for p in journal_path.parent.glob(f'{stem}-gen.*.journal')} \
+            if journal_path.parent.is_dir() else set()
+        if project:
+            siblings |= {f'{stem}-gen.labour.journal', f'{stem}-gen.materials.journal'}
+        siblings = sorted(siblings)
         journal_path.parent.mkdir(parents=True, exist_ok=True)
         lines = [f'; {journal_path.stem} — master journal, auto-created', ''] + \
                 [f'include {name}' for name in siblings]
         journal_path.write_text('\n'.join(lines) + '\n')
-        return
     import re as _re
     text = journal_path.read_text(errors='replace')
     # hledger reads the path to the end of the line, spaces included ((\S+) made a stray
@@ -6239,7 +6247,7 @@ def api_t_timedot_write():
     td.parent.mkdir(parents=True, exist_ok=True)
     td.write_text(content)
     master_stem = td.stem.removesuffix('-gen')
-    _ensure_journal_stubs(td.parent / f'{master_stem}.journal')
+    _ensure_journal_stubs(td.parent / f'{master_stem}.journal', project=td.stem.endswith('-gen'))
     _nb_index_add(td)
     _hledger_cache.clear()
     return jsonify({'success': True, 'path': str(td)})
@@ -6362,8 +6370,15 @@ def api_t_journal_from_csv():
     return jsonify({'success': True, 'path': str(out_path)})
 
 
+def _marker_cutoff(ref: str) -> str:
+    """The last day a billing marker covers: its `thru YYYY-MM-DD`, else (markers from
+    before 2026-12-27) its first date, else ''. Twin: _cbqlCutoff (nbweb-codeblocks.js)."""
+    m = re.search(r'\bthru\s+(\d{4}-\d{2}-\d{2})', ref) or re.search(r'(\d{4}-\d{2}-\d{2})', ref)
+    return m.group(1) if m else ''
+
+
 def _last_invoice_cutoff(journal_key: str) -> str:
-    """Read the project diary alongside the journal and return the date of the
+    """Read the project diary alongside the journal and return the cutoff date of the
     last INVOICED marker, or '' if none. Diary lives at ../name.md relative to
     the journals/ folder (e.g. journals/nathan.journal → ../nathan.md)."""
     if not journal_key:
@@ -6373,9 +6388,9 @@ def _last_invoice_cutoff(journal_key: str) -> str:
     if not diary.exists():
         return ''
     for line in reversed(diary.read_text(errors='replace').splitlines()):
-        m = re.search(r'INVOICED:\s+\S+\s+(\d{4}-\d{2}-\d{2})', line)
+        m = re.search(r'INVOICED:\s+(\S+\s+\d{4}-\d{2}-\d{2}.*)', line)
         if m:
-            return m.group(1)
+            return _marker_cutoff(m.group(1))
     return ''
 
 
@@ -6393,9 +6408,10 @@ def _scope_predicate(scope: str, cutoff: str, today: str):
     return lambda d: (not cutoff) or d > cutoff
 
 
-def _parse_labour_entries(journal_key: str, scope: str = 'since_invoice'):
+def _parse_labour_entries(journal_key: str, scope: str = 'since_invoice', through: str = ''):
     """Parse labour journal into per-entry dicts. Returns (entries, total_cad).
-    Each entry: {date, hours, description, amount}
+    Each entry: {date, hours, description, amount, journal_rate}
+    through: last date to include ('' = no end).
     scope: 'since_invoice' (default, invoicing) | 'future' | 'all' (quotes)."""
     if not journal_key:
         return [], 0.0
@@ -6408,14 +6424,15 @@ def _parse_labour_entries(journal_key: str, scope: str = 'since_invoice'):
     include = _scope_predicate(scope, cutoff, str(_date.today()))
     entries, total, cur = [], 0.0, None
     for line in labour_j.read_text(errors='replace').splitlines():
-        m = re.match(r'^(\d{4}-\d{2}-\d{2})\s+\S.*?—\s*([\d.]+)h\s*@\s*\$[\d.]+(?:\s*;\s*(.+))?', line)
+        m = re.match(r'^(\d{4}-\d{2}-\d{2})\s+\S.*?—\s*([\d.]+)h\s*@\s*\$([\d.]+)(?:\s*;\s*(.+))?', line)
         if m:
             entry_date = m.group(1)
-            if not include(entry_date):
+            if not include(entry_date) or (through and entry_date > through):
                 cur = None
                 continue
             cur = {'date': entry_date, 'hours': float(m.group(2)),
-                   'description': (m.group(3) or '').strip(), 'amount': 0.0}
+                   'description': (m.group(4) or '').strip(), 'amount': 0.0,
+                   'journal_rate': float(m.group(3))}
             entries.append(cur)
         elif cur:
             # .*\S, not \S+: an account name may contain spaces ("Acme:Garden shed wall")
@@ -6426,7 +6443,7 @@ def _parse_labour_entries(journal_key: str, scope: str = 'since_invoice'):
     return entries, round(total, 2)
 
 
-def _invoice_journal_totals(journal_key: str, scope: str = 'since_invoice'):
+def _invoice_journal_totals(journal_key: str, scope: str = 'since_invoice', through: str = ''):
     """Read labour + all csv-token expense journals.
     Returns (labour_total, expense_dict) where expense_dict = {token: (subtotal, gross)}.
     Discovers tokens by globbing {stem}.*.journal, skipping labour.
@@ -6437,7 +6454,7 @@ def _invoice_journal_totals(journal_key: str, scope: str = 'since_invoice'):
     historical materials total, unconditionally. That was latent double-counting
     (the same material purchase could appear on multiple invoices). Now scoped
     the same way labour already was, using each transaction's own date line."""
-    _, labour_total = _parse_labour_entries(journal_key, scope)
+    _, labour_total = _parse_labour_entries(journal_key, scope, through)
     expense_dict = {}
     if journal_key:
         from datetime import date as _date
@@ -6453,7 +6470,7 @@ def _invoice_journal_totals(journal_key: str, scope: str = 'since_invoice'):
             for line in p.read_text(errors='replace').splitlines():
                 m0 = re.match(r'^(\d{4}-\d{2}-\d{2})\s+\S', line)
                 if m0:
-                    txn_ok = include(m0.group(1))
+                    txn_ok = include(m0.group(1)) and not (through and m0.group(1) > through)
                     continue
                 if not txn_ok:
                     continue
@@ -6602,10 +6619,8 @@ def _marker_groups(body: str, scope: str, marker_type: str = 'MILESTONE', bounda
             scope_start, scope_end = 0, boundary_m['line'] + 1
     else:  # since_invoice
         billing = [m for m in markers if m['type'] in ('INVOICED', 'CLOSED')]
-        cutoff_date = ''
-        if billing:
-            _cutoff_m = re.search(r'(\d{4}-\d{2}-\d{2})', billing[-1]['ref'])
-            cutoff_date = _cutoff_m.group(1) if _cutoff_m else ''
+        # A marker with no date cuts nothing off, as in _last_invoice_cutoff
+        cutoff_date = next((c for m in reversed(billing) if (c := _marker_cutoff(m['ref']))), '')
         scope_start = _line_for_date_after(lines, cutoff_date)
         # Bounded at TODAY when one exists -- "since_invoice" means
         # already-logged work since the last billing event, for either
@@ -6740,29 +6755,37 @@ def _billing_summary_for_scope(diary_body: str, journal_key: str, scope: str,
     }
 
 
+def _timedot_hours(t: str) -> float:
+    """1.5, 1.5h, 90m, or dots (a quarter hour each). Twin: _timedotParseTime (nbweb-codeblocks.js)."""
+    m = re.fullmatch(r'(\d+(?:\.\d+)?)([hm]?)', t.strip())
+    if m:
+        return float(m.group(1)) / (60 if m.group(2) == 'm' else 1)
+    return t.count('.') * 0.25
+
+
+_TIMEDOT_TIME = r'([. ]+|\d+(?:\.\d+)?[hm]?)\s*(?:;\s*(.*))?$'
+
+
 def _parse_timedot(text: str, fallback_date: str) -> list:
     """Return [(date, hours, comment), ...] from raw timedot block content.
-    Ported verbatim from djp:.tools/gen-project-journal.py's _parse_timedot —
-    already proven against real diary content (nathan.md and others)."""
+
+    Twin of _timedotParseLine (nbweb-codeblocks.js), which writes the labour journal: a line
+    this one can't read is work milestone billing drops without a word. It missed hours with
+    no account ("6; building forms") and 1.5h / 90m until 2026-12-27 (test_timedot_parse.py)."""
     entries  = []
     cur_date = fallback_date
     for line in text.splitlines():
         s = line.strip()
-        if not s or s.startswith('#'):
+        if not s or s[0] in ';#*' or s.startswith('//'):
             continue
-        m = re.match(r'^(\d{4}-\d{2}-\d{2})\s*$', s)
+        m = re.match(r'^(\d{4})[-/](\d{2})[-/](\d{2})\s*$', s)
         if m:
-            cur_date = m.group(1)
+            cur_date = '-'.join(m.groups())
             continue
-        m = re.match(r'^\s*\S.*?\s{2,}([.\d]+)\s*(?:;\s*(.*))?$', line)
-        if m:
-            h_str, comment = m.group(1), (m.group(2) or '').strip()
-            try:
-                hours = float(h_str)
-            except ValueError:
-                hours = h_str.count('.') * 0.25
-            if cur_date:
-                entries.append((cur_date, hours, comment))
+        m = re.match(r'^.+?\s{2,}' + _TIMEDOT_TIME, s) or re.match(_TIMEDOT_TIME, s)
+        hours = _timedot_hours(m.group(1)) if m else 0
+        if hours and cur_date:
+            entries.append((cur_date, hours, (m.group(2) or '').strip()))
     return entries
 
 
@@ -6821,10 +6844,16 @@ def _money_or_dash(raw: str) -> str:
         return raw or '—'
 
 
+def _fmt_hours(h: float) -> str:
+    """6.5, 9.0, 6.75: at least one decimal, never a rounded quarter hour."""
+    s = f'{h:.2f}'
+    return s[:-1] if s.endswith('0') else s
+
+
 def _labour_row(e: dict, fallback_rate: float, show_date: bool = True) -> str:
     desc = (e['description'] or '—')[:60]
     prefix = f"{e['date']} | " if show_date else ''
-    return f"| {prefix}{desc} | {e['hours']:.1f} | ${_entry_rate(e, fallback_rate):.2f} | ${e['amount']:.2f} |"
+    return f"| {prefix}{desc} | {_fmt_hours(e['hours'])} | ${_entry_rate(e, fallback_rate):.2f} | ${e['amount']:.2f} |"
 
 
 def _build_labour_table(entries: list, rate_unit_abbrev: str, fallback_rate: float,
@@ -6851,7 +6880,7 @@ def _build_labour_table(entries: list, rate_unit_abbrev: str, fallback_rate: flo
     if rows:
         lines = '\n'.join(rows)
     else:
-        tail = f"Labour | {total_hours:.1f} | ${fallback_rate:.2f} | ${total_amount:.2f} |"
+        tail = f"Labour | {_fmt_hours(total_hours)} | ${fallback_rate:.2f} | ${total_amount:.2f} |"
         lines = f"| — | {tail}" if show_date else f"| {tail}"
     return lines, current_rate
 
@@ -7326,6 +7355,120 @@ def api_t_marker_groups():
     return jsonify({'groups': out, 'grand_total': grand_total, 'btype': btype})
 
 
+def _invoice_draft(diary_body: str, journal_key: str, scope: str, marker_ref: str, through: str,
+                   rate: float, rate_unit_abbrev: str, btype: str, default_date: str) -> dict:
+    """What an invoice for this scope would bill, for both preflight and generate, so the
+    dialog can't show one thing and the document say another.
+
+    `thru` is the last day it covers (the marker records it; '' for since_marker). `problems`
+    stop the invoice; `warnings` don't: work it leaves for the next one, or journals that lag
+    the diary. Whatever isn't billed must be named: silence is how work went unbilled."""
+    import datetime as _dt
+    lines    = diary_body.split('\n')
+    since    = _last_invoice_cutoff(journal_key)
+    today_ln = next((m['line'] for m in _diary_markers(diary_body) if m['type'] == 'TODAY'), len(lines))
+    start    = _line_for_date_after(lines, since)
+    groups   = _marker_groups(diary_body, scope, 'MILESTONE', marker_ref) or []
+    # until_marker reaches back to the start of the diary: never re-bill an invoiced period
+    groups   = [{**g, 'line_start': max(g['line_start'], start)} for g in groups if g['line_end'] > start]
+    if scope == 'since_invoice':
+        end    = _line_for_date_after(lines, through)
+        groups = [g for g in groups if g['line_end'] < end]
+    problems, warnings, thru, entries, expenses = [], [], through, [], {}
+
+    if groups:
+        totals  = _marker_group_totals(groups, lines, rate, rate_unit_abbrev, btype, default_date)
+        rows    = [e for t in totals for e in t['entries']]
+        labour  = round(sum(t['labour_total'] for t in totals), 2)
+        hours   = round(sum(t['hours'] for t in totals), 2)
+        mat_sub, mat_gross = (round(sum(t[k] for t in totals), 2) for k in ('materials_sub', 'materials_gross'))
+        rest    = groups[-1]['line_end'] + 1
+        heads   = [m.group(1) for ln in lines[:rest] if (m := re.match(r'^#{1,6}\s+(\d{4}-\d{2}-\d{2})', ln))]
+        thru    = heads[-1] if heads else through
+    elif scope in ('since_marker', 'until_marker'):
+        # no flat fallback: its date filter knows neither scope (see _billing_summary_for_scope)
+        rows, labour, hours, mat_sub, mat_gross, rest = [], 0.0, 0.0, 0.0, 0.0, None
+        problems.append('Nothing to bill: this range has no unbilled milestone. '
+                        'Set the Timeline to TODAY to bill by date.')
+    else:
+        labour, expenses = _invoice_journal_totals(journal_key, scope, through)
+        entries, _ = _parse_labour_entries(journal_key, scope, through)
+        rows      = entries
+        hours     = round(sum(e['hours'] for e in rows), 2)
+        mat_sub   = round(sum(v[0] for v in expenses.values()), 2)
+        mat_gross = round(sum(v[1] for v in expenses.values()), 2)
+        rest      = _line_for_date_after(lines, max(through, since))
+
+    def _logged(a, b):
+        text = '\n'.join(lines[a:b])
+        mats = [_csv_token_subtotal(text, t, default_date) for t in _csv_tokens_in_text(text)]
+        return (_parse_timedot_slice(text, default_date, rate), round(sum(m[0] for m in mats if m), 2))
+
+    if scope == 'since_invoice' and through > str(_dt.date.today()):
+        problems.append(f'Bill through {through} is in the future.')
+    if scope == 'since_invoice' and since and through <= since:
+        problems.append(f'Everything to {since} is already invoiced: bill through a later date.')
+    elif not problems and not hours and not (mat_sub or mat_gross):
+        logged = sum(e['hours'] for e in _logged(start, min(rest, today_ln))[0]) if not groups else 0
+        problems.append(f'The diary has {logged:g} h for this period but the journal has none: '
+                        'save a timedot block in the diary to build it.' if logged
+                        else 'Nothing to bill in this period.')
+    if any(e['hours'] and not e['amount'] for e in rows):
+        problems.append('Some entries have hours but no dollars: check rate: on the project note, '
+                        'then save a timedot block to rebuild the journal.')
+    else:
+        bad = [e['date'] for e in rows
+               if 'journal_rate' in e and abs(e['amount'] - e['hours'] * e['journal_rate']) > 0.011]
+        if bad:
+            problems.append(f"Hours × rate doesn't match the amount on {', '.join(bad)}.")
+    if abs(sum(e['amount'] for e in rows) - labour) > 0.011:
+        problems.append("The rows don't add up to the labour total.")
+
+    if rest is not None and scope != 'since_marker' and rest < today_ln:
+        left, left_mat = _logged(rest, today_ln)
+        what = ([f"{sum(e['hours'] for e in left):g} h"] if left else []) + \
+               ([f'${left_mat:.2f} of materials'] if left_mat else [])
+        if what:
+            warnings.append(f"Not on this invoice: {' and '.join(what)} logged after "
+                            f"{'the last milestone' if groups else through}.")
+        same = sum(e['hours'] for e in left if e['date'] <= thru)
+        if same:
+            warnings.append(f'{same:g} h of that is dated {thru} or earlier, so no later invoice would '
+                            'pick it up: give it its own date, or move the milestone below it.')
+    if scope == 'since_invoice' and not groups and not problems:
+        logged = sum(e['hours'] for e in _logged(start, min(rest, today_ln))[0])
+        if abs(logged - hours) > 0.011:
+            warnings.append(f'The diary has {logged:g} h for this period but the journal has {hours:g} h: '
+                            'save a timedot block in the diary to rebuild it.')
+
+    return {'milestones': groups, 'entries': entries, 'expenses': expenses, 'labour_total': labour,
+            'labour_hours': hours, 'materials_sub': mat_sub, 'materials_gross': mat_gross,
+            'since': since, 'thru': '' if scope == 'since_marker' else thru,
+            'problems': problems, 'warnings': warnings}
+
+
+def _insert_invoiced_marker(text: str, line: str, thru: str) -> str:
+    """Put an INVOICED marker after the last day it covers: before the first later diary
+    heading, else before > TODAY: (_insert_before_today). The Time and Timeline blocks slice
+    at the marker's line, so its place has to agree with its date."""
+    lines = text.split('\n')
+    at    = _line_for_date_after(lines, thru) if thru else len(lines)
+    today = next((i for i, ln in enumerate(lines) if ln.startswith('> TODAY:')), len(lines))
+    if at >= today:
+        return _insert_before_today(text, line)
+    return '\n'.join(lines[:at] + [line, ''] + lines[at:])
+
+
+def _through_param(raw) -> 'str | None':
+    """A `through` date: today when blank, None when it isn't a date."""
+    import datetime as _dt
+    raw = str(raw or '').strip()
+    try:
+        return str(_dt.date.fromisoformat(raw)) if raw else str(_dt.date.today())
+    except ValueError:
+        return None
+
+
 @app.route('/api/t/invoice/preflight')
 def api_t_invoice_preflight():
     import datetime as _dt
@@ -7345,6 +7488,9 @@ def api_t_invoice_preflight():
         return jsonify({'error': 'marker_ref required for since_marker/until_marker scope'}), 400
     if not selector:
         return jsonify({'error': 'selector required'}), 400
+    through = _through_param(request.args.get('through'))
+    if not through:
+        return jsonify({'error': 'through must be a date (YYYY-MM-DD)'}), 400
     note_path = _resolve_to_nb_path(selector)
     if not note_path or not note_path.exists():
         return jsonify({'error': 'note not found'}), 404
@@ -7363,13 +7509,9 @@ def api_t_invoice_preflight():
         str(meta.get('rate_unit') or _fcfg.get('rate_unit') or 'hour').strip().lower(), 'hr')
     default_date = str(meta.get('started') or _dt.date.today())
 
-    # Same milestone-grouped-first decision api_t_invoice_generate itself
-    # makes when building the real document -- see _billing_summary_for_scope's
-    # own docstring for why this must match generate exactly, not just
-    # approximate it via the older flat/journal-only computation.
-    summary = _billing_summary_for_scope(
-        diary_body, journal_key, scope, rate, rate_unit_abbrev, btype, default_date,
-        boundary=marker_ref)
+    # the same draft generate builds from, so the dialog can't disagree with the document
+    summary = _invoice_draft(diary_body, journal_key, scope, marker_ref, through,
+                             rate, rate_unit_abbrev, btype, default_date)
     labour_total = summary['labour_total']
     labour_hours = summary['labour_hours']
     mat_sub      = summary['materials_sub']
@@ -7383,7 +7525,7 @@ def api_t_invoice_preflight():
     # Empty string means never invoiced (since project start). Only
     # meaningful for scope=since_invoice -- a marker-relative scope's own
     # label is built from marker_ref instead (see the dialog's own JS).
-    since_date = _last_invoice_cutoff(journal_key) if scope == 'since_invoice' else ''
+    since_date = summary['since'] if scope == 'since_invoice' else ''
 
     today = _dt.date.today()
     year  = today.year
@@ -7416,6 +7558,10 @@ def api_t_invoice_preflight():
         'labour_hours':      labour_hours,
         'labour_total':      labour_total,
         'since_date':        since_date,
+        'through':           through,
+        'thru':              summary['thru'],
+        'problems':          summary['problems'],
+        'warnings':          summary['warnings'],
         # Per-token breakdown isn't naturally available from the aggregated
         # milestone-grouped summary, and no frontend code reads this field
         # anyway (grepped) -- kept as an empty dict rather than removed, to
@@ -7450,6 +7596,9 @@ def api_t_invoice_generate():
         return jsonify({'error': 'marker_ref required for since_marker/until_marker scope'}), 400
     if not selector or not invoice_num:
         return jsonify({'error': 'selector and invoice_num required'}), 400
+    through = _through_param(data.get('through'))
+    if not through:
+        return jsonify({'error': 'through must be a date (YYYY-MM-DD)'}), 400
 
     note_path = _resolve_to_nb_path(selector)
     if not note_path or not note_path.exists():
@@ -7475,30 +7624,17 @@ def api_t_invoice_generate():
     rate_unit_abbrev = {'hour': 'hr', 'day': 'day'}.get(
         str(meta.get('rate_unit') or _fcfg.get('rate_unit') or 'hour').strip().lower(), 'hr')
     default_date = str(meta.get('started') or _dt.date.today())
-    _milestones  = _marker_groups(diary_body, scope, 'MILESTONE', marker_ref)
-
+    draft        = _invoice_draft(diary_body, journal_key, scope, marker_ref, through,
+                                  rate, rate_unit_abbrev, btype, default_date)
+    if draft['problems']:
+        return jsonify({'error': ' '.join(draft['problems']), 'problems': draft['problems']}), 422
+    _milestones  = draft['milestones']
+    entries, expense_dict      = draft['entries'], draft['expenses']
+    labour_total, labour_hours = draft['labour_total'], draft['labour_hours']
+    mat_sub, mat_gross         = draft['materials_sub'], draft['materials_gross']
     if _milestones:
-        # Milestone markers inside the invoiced period are rare in practice
-        # (MILESTONE content normally lives past > TODAY:, in quote/planning
-        # territory) but handled the same way, per-milestone sections instead
-        # of one flat table — see _render_milestone_sections.
-        milestone_md, labour_total, mat_sub, mat_gross = _render_milestone_sections(
-            _milestones, diary_body.split('\n'), rate, rate_unit_abbrev, btype, default_date)
-        entries, labour_hours = None, None
-    elif scope in ('since_marker', 'until_marker'):
-        # No meaningful flat-path fallback for a marker-relative scope --
-        # see _billing_summary_for_scope's own docstring for why falling
-        # through to _invoice_journal_totals's date-based computation here
-        # would silently give a WRONG answer rather than an honest empty
-        # result (its own scope handling doesn't recognize either name).
-        milestone_md, labour_total, mat_sub, mat_gross = '', 0.0, 0.0, 0.0
-        entries, labour_hours, expense_dict = [], 0.0, {}
-    else:
-        labour_total, expense_dict = _invoice_journal_totals(journal_key, scope)
-        entries, _ = _parse_labour_entries(journal_key, scope)
-        mat_sub   = sum(v[0] for v in expense_dict.values())
-        mat_gross = sum(v[1] for v in expense_dict.values())
-        labour_hours = round(sum(e['hours'] for e in entries), 2)
+        milestone_md = _render_milestone_sections(
+            _milestones, diary_body.split('\n'), rate, rate_unit_abbrev, btype, default_date)[0]
 
     # Derive notebook + relative folder
     nb_root     = NB_DIR / notebook
@@ -7626,7 +7762,7 @@ def api_t_invoice_generate():
             # but blended (not the flat frontmatter rate) so hours × rate
             # still equals the total shown, same fix as preflight.
             display_rate = round(labour_total / labour_hours, 2) if labour_hours else rate
-            labour_row = f'| Labour | {labour_hours:.1f} h × ${display_rate:.2f} | ${labour_total:.2f} |\n'
+            labour_row = f'| Labour | {_fmt_hours(labour_hours)} h × ${display_rate:.2f} | ${labour_total:.2f} |\n'
             mat_row    = f'| Materials | cost + HST | ${mat_gross:.2f} |\n' if mat_gross > 0 else ''
             services_header = '| Description | Detail | Amount |\n|---|---|---|\n'
             services_body   = f'{labour_row}{mat_row}'
@@ -7697,7 +7833,10 @@ invoice_num: {invoice_num}
     extra_files = []
     if diary_path.exists():
         inv_line = f'> INVOICED: {invoice_num}  {inv_date}  ${ar_total:.2f} {btype}'
-        diary_path.write_text(_insert_before_today(diary_path.read_text(errors='replace'), inv_line))
+        if draft['thru']:
+            inv_line += f"  thru {draft['thru']}"
+        diary_path.write_text(_insert_invoiced_marker(diary_path.read_text(errors='replace'),
+                                                      inv_line, draft['thru']))
         extra_files.append(str(diary_path.relative_to(nb_root)))
 
     rel_in_nb  = inv_path.relative_to(nb_root)

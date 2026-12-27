@@ -6180,7 +6180,8 @@
         const todayM  = markers.find(m => /^TODAY:/i.test(m.label));
         const today   = NbWeb.isoDate();
 
-        const dateFromLabel = label => { const m = label.match(/\b(\d{4}-\d{2}-\d{2})\b/); return m ? m[1] : null; };
+        // The last day a marker covers: `thru DATE`, else its first date. Twin: _marker_cutoff (app.py).
+        const _cbqlCutoff = label => (label.match(/\bthru\s+(\d{4}-\d{2}-\d{2})\b/) || label.match(/\b(\d{4}-\d{2}-\d{2})\b/) || [])[1] || null;
         const nextDay = d => { if (!d) return null; const dt = new Date(d + 'T12:00:00'); dt.setDate(dt.getDate() + 1); return NbWeb.isoDate(dt); };
 
         if (!timeframe || timeframe === 'all') return { from: null, to: null };
@@ -6190,8 +6191,8 @@
             // its position matters. Real wall-clock `today` is the only authority.
             // `to` must be exclusive-bound past today (like `future` below), or
             // hledger's date:X..Y (Y exclusive) silently drops today's entries.
-            const last = billing[billing.length - 1];
-            return { from: nextDay(last ? dateFromLabel(last.label) : null), to: nextDay(today) };
+            const last = billing.map(b => _cbqlCutoff(b.label)).filter(Boolean).pop();   // a marker with no date cuts nothing
+            return { from: nextDay(last), to: nextDay(today) };
         }
 
         if (timeframe === 'future') {
@@ -6202,8 +6203,9 @@
         // Specific marker label (e.g. "INVOICED: INV-2026-004  2026-06-27 ...")
         const idx = markers.findIndex(m => m.label === timeframe);
         if (idx < 0) return { from: null, to: null };
-        const prev = billing.filter(b => b.line < markers[idx].line).pop();
-        return { from: nextDay(prev ? dateFromLabel(prev.label) : null), to: dateFromLabel(markers[idx].label) };
+        const prev = billing.filter(b => b.line < markers[idx].line).map(b => _cbqlCutoff(b.label)).filter(Boolean).pop();
+        // hledger's end date is exclusive: nextDay, or the marker's own last day is left out
+        return { from: nextDay(prev), to: nextDay(_cbqlCutoff(markers[idx].label)) };
     }
 
     async function _loadHledgerCBQLBlock(el) {
