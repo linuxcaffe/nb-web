@@ -6418,7 +6418,8 @@ def _parse_labour_entries(journal_key: str, scope: str = 'since_invoice'):
                    'description': (m.group(3) or '').strip(), 'amount': 0.0}
             entries.append(cur)
         elif cur:
-            m2 = re.match(r'\s+Assets:AR:\S+\s+([\d.]+)\s+CAD', line)
+            # .*\S, not \S+: an account name may contain spaces ("Acme:Garden shed wall")
+            m2 = re.match(r'\s+Assets:AR:.*\S\s+([\d.]+)\s+CAD', line)
             if m2:
                 cur['amount'] = float(m2.group(1))
                 total += cur['amount']
@@ -6456,7 +6457,7 @@ def _invoice_journal_totals(journal_key: str, scope: str = 'since_invoice'):
                     continue
                 if not txn_ok:
                     continue
-                m = re.match(r'\s+Expenses:\S+\s+([\d.]+)\s+CAD', line)
+                m = re.match(r'\s+Expenses:.*\S\s+([\d.]+)\s+CAD', line)
                 if m: sub += float(m.group(1))
                 m2 = re.match(r'\s+Assets:Bank:\S+\s+-([\d.]+)\s+CAD', line)
                 if m2: gross += float(m2.group(1))
