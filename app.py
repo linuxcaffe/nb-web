@@ -556,7 +556,11 @@ def parse_frontmatter(text):
                 for line in block.splitlines():
                     if ':' in line:
                         k, _, v = line.partition(':')
-                        meta[k.strip()] = v.strip()
+                        v = v.strip()
+                        # a value's own quotes, but not `"yes" or "no"`
+                        if len(v) > 1 and v[0] in '"\'' and v[-1] == v[0] and v[0] not in v[1:-1]:
+                            v = v[1:-1]
+                        meta[k.strip()] = v
             text = fm_text[end + 4:].lstrip()
     return meta, text
 
