@@ -2152,6 +2152,10 @@ _LOGIN_HTML = '''<!DOCTYPE html>
     <input name="password" type="password" autocomplete="current-password">
     <button type="submit">Sign in</button>
   </form>
+  <script>
+    /* the note a link named (#notebook:path): the redirect after the login carries it on */
+    document.getElementById('lf').action = '/login' + location.hash;
+  </script>
 </body>
 </html>'''
 

@@ -14,7 +14,7 @@
             // The cache outlives the session (a web-app window restored after its cookie went):
             // check once, or the SW's cached shell loads with every call answering 401.
             fetch('/api/me').then(r => {
-                if (r.status === 401) { sessionStorage.removeItem(CACHE_KEY); location.href = '/login'; }
+                if (r.status === 401) { sessionStorage.removeItem(CACHE_KEY); location.href = '/login' + location.hash; }
             }).catch(() => {});
         } else {
             const r = await fetch('/api/me');
@@ -22,7 +22,7 @@
                 user = await r.json();
                 sessionStorage.setItem(CACHE_KEY, JSON.stringify(user));
             } else if (r.status === 401) {
-                location.href = '/login';
+                location.href = '/login' + location.hash;
                 return;
             }
         }
