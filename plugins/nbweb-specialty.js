@@ -169,7 +169,8 @@
         // note itself last heard, marked not live. Never "orphaned": the task may be fine
         // wherever Taskwarrior is.
         if (note._twMissing) return `<span class="nb-specialty-pill nb-task-missing">${_esc(note._twMissing)}</span>`;
-        if (!tasks) return `<span class="nb-specialty-pill" title="${_esc(note._twError || '')}">Taskwarrior unavailable</span>`;
+        // task failed: that says nothing about this task, so no "not found" and no Orphaned
+        if (!tasks) return `<span class="nb-specialty-pill" title="${_esc(note._twError || '')}">Taskwarrior can't be read</span>`;
         if (!tasks.length) {
             const uuid = (note._twUuids || [])[0];
             return `<span class="nb-specialty-pill nb-task-late" title="Purged, or not synced to this machine yet">task not found here</span>` +
@@ -215,7 +216,7 @@
                 `<div class="nb-task-strip-line">${many ? `<span class="nb-task-strip-id">${_esc(t.id ? String(t.id) : String(t.uuid).slice(0, 8))}</span>` : ''}${_taskAttrs(t)}</div>`
             ).join('')}</div>`;
         }
-        if (!(note._twMissing || (tasks && !tasks.length))) return '';
+        if (!(note._twMissing || note._twError || (tasks && !tasks.length))) return '';
         // not readable here: the note's own record of the task (the tw_ keys, nb tw status)
         const m = note.meta || {};
         const list = v => Array.isArray(v) ? v : String(v || '').split(/[\s,]+/).filter(Boolean);

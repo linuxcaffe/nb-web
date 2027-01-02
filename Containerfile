@@ -14,7 +14,7 @@
 #   podman run -d --name nb-web \
 #     -p 5001:5001 \
 #     -v ~/.nb:/home/nbweb/.nb:Z \
-#     -v ~/.taskrc:/home/nbweb/.taskrc:Z,ro \
+#     -e TASKRC=/home/nbweb/.task/.taskrc \
 #     -v ~/.task:/home/nbweb/.task:Z \
 #     -v ~/dev:/home/nbweb/dev:Z \
 #     -v ~/.config/gh:/home/nbweb/.config/gh:Z,ro \
@@ -30,6 +30,9 @@
 # Disk: podman 3.4 leaks layers on every rebuild (~5 GB each; no prune removes them). When
 # rebuild-container.sh or sys-podman-leak says so: stop the service, `podman system reset -f`,
 # rebuild (CLAUDE.md invariant 26).
+#
+# TASKRC, not a mount of ~/.taskrc: a single mounted file stays the old one when something
+# replaces it (a sync of ~/.task did, 2027-01-02). If yours isn't in ~/.task, mount it instead.
 #
 # TZ matters: the image's own zone is UTC, so without it every server-side date (template
 # {{date}}/{{day}}/{{time}}, {{date:}} queries, nb's dates, quotes and invoices) is tomorrow's

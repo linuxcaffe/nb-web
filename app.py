@@ -3858,7 +3858,7 @@ def api_task_action():
         return jsonify({'error': 'action must be done, start, or stop'}), 400
     try:
         result = subprocess.run(
-            ['task'] + _TW_RC + [f'uuid:{uuid}', action],
+            ['task'] + _TW_RC + ['rc.context=none', f'uuid:{uuid}', action],
             capture_output=True, text=True,
             env={**os.environ, 'NO_COLOR': '1', 'TERM': 'dumb'},
             timeout=10,
@@ -4191,8 +4191,11 @@ def api_tw_note_edit():
 def _tw_run(args, hooks):
     """Run `task <args>` → (returncode, stdout, stderr). Reads run with hooks off; writes with
     hooks on, as tw-web's do (timelog on start/stop, recurrence on done, gittw). stdin is
-    empty so a hook that prompts gets EOF instead of hanging the request."""
+    empty so a hook that prompts gets EOF instead of hanging the request. No context: a note
+    names its task by uuid, and done/start/stop/delete would say "No matches" for a task
+    outside the active one (export, info and modify ignore it anyway)."""
     rc = ['rc.confirmation=no', 'rc.abbreviation.minimum=2'] if hooks else list(_TW_RC)
+    rc.append('rc.context=none')
     try:
         r = subprocess.run(['task'] + rc + list(args), capture_output=True, text=True, input='',
                            env={**os.environ, 'NO_COLOR': '1', 'TERM': 'dumb'}, timeout=30)
@@ -4200,7 +4203,10 @@ def _tw_run(args, hooks):
         return 127, '', 'taskwarrior not found'
     except subprocess.TimeoutExpired:
         return 124, '', 'task timed out'
-    return r.returncode, r.stdout, strip_ansi(r.stderr).strip()
+    # task announces its rc file and every rc. word on stderr: not part of what went wrong
+    err = [l for l in strip_ansi(r.stderr).splitlines()
+           if not re.match(r'(TASKRC|TASKDATA|Configuration) override', l)]
+    return r.returncode, r.stdout, '\n'.join(err).strip()
 
 
 def _task_note(selector, write):
@@ -4245,6 +4251,8 @@ def api_tw_note_tasks():
     code, out, errtext = _tw_run(filt + ['export'], hooks=False)
     if code == 127:   # no task here: not "no such task" (every note looked orphaned, M7 a)
         return jsonify({'error': TW_MISSING_TASK, 'missing': 'task'}), 503
+    if code not in (0, 1):   # nor is an error: "gone" offers to delete the note (1: no matches)
+        return jsonify({'error': errtext or 'task export failed'}), 502
     try:
         tasks = json.loads(out or '[]')
     except json.JSONDecodeError:
